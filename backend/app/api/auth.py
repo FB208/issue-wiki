@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import create_access_token, get_password_hash, verify_password
 from app.dependencies import get_current_user, get_db, get_redis
-from app.models import User, UserRole
+from app.models import PaymentStatus, SponsorOrder, User, UserRole
 from app.schemas import LoginRequest, PasswordUpdate, RegisterRequest, ResetPasswordRequest, SendCodeRequest, TokenOut, UserOut, UserProfileUpdate
 from app.services.notification import enforce_send_limit, generate_code, send_verification_code, store_code, verify_code
 
@@ -50,6 +50,16 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db), client: Re
         role=UserRole.user.value,
     )
     db.add(user)
+    db.flush()
+    if user.email:
+        db.query(SponsorOrder).filter(
+            SponsorOrder.user_id.is_(None),
+            SponsorOrder.contact_email == user.email,
+            SponsorOrder.status == PaymentStatus.paid.value,
+        ).update(
+            {SponsorOrder.user_id: user.id, SponsorOrder.is_guest: False},
+            synchronize_session=False,
+        )
     db.commit()
     db.refresh(user)
     token = create_access_token(str(user.id), {"role": user.role})

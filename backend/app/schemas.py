@@ -190,6 +190,15 @@ class SponsorRankingItemOut(BaseModel):
 
 class SponsorCreate(BaseModel):
     amount: Decimal | None = Field(default=None, gt=0)
+    email: EmailStr | None = None
+    nickname: str | None = Field(default=None, max_length=80)
+
+    @field_validator("nickname")
+    @classmethod
+    def strip_nickname(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
 
 
 class SponsorIntentOut(BaseModel):
@@ -212,6 +221,8 @@ class SponsorOrderOut(OrmModel):
     task_id: int | None
     user_id: int | None
     is_guest: bool
+    sponsor_name: str | None = None
+    contact_email: str | None = None
     merchant_order_no: str
     afdian_order_no: str | None = None
     afdian_user_id: str | None = None
@@ -229,6 +240,14 @@ class SponsorOrderOut(OrmModel):
     paid_at: datetime | None
     callback_at: datetime | None
     payment_url: str | None = None
+
+
+class SponsorOrderStatusOut(OrmModel):
+    merchant_order_no: str
+    amount: Decimal
+    channel: str
+    status: str
+    paid_at: datetime | None
 
 
 class FolderCreate(BaseModel):

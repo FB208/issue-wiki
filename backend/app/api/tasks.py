@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.utils import page_payload, paginate_query, serialize_task, serialize_task_with_metrics, task_metrics_query
 from app.dependencies import get_current_user, get_current_user_optional, get_db
-from app.models import PaymentChannel, SponsorOrder, Task, TaskComment, TaskSource, TaskStatus, User
+from app.models import PaymentChannel, PaymentStatus, SponsorOrder, Task, TaskComment, TaskSource, TaskStatus, User
 from app.schemas import CommentCreate, Page, SponsorCreate, SponsorIntentOut, SponsorOrderOut, TaskCommentOut, TaskDemandCreate, TaskOut
 from app.services.github_sync import sync_comment_to_github_background
 from app.services.payment import (
@@ -101,7 +101,10 @@ def my_orders(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Page[SponsorOrderOut]:
-    query = db.query(SponsorOrder).filter(SponsorOrder.user_id == user.id).order_by(SponsorOrder.created_at.desc())
+    query = db.query(SponsorOrder).filter(
+        SponsorOrder.user_id == user.id,
+        SponsorOrder.status == PaymentStatus.paid.value,
+    ).order_by(SponsorOrder.created_at.desc())
     items, total, page, page_size = paginate_query(query, page, page_size)
     return page_payload(items, total, page, page_size)
 
@@ -197,7 +200,14 @@ def create_sponsor_order(
         )
 
     try:
-        order, result = create_xorpay_sponsor_order(db, task, user, payload.amount if payload else None)
+        order, result = create_xorpay_sponsor_order(
+            db,
+            task,
+            user,
+            payload.amount if payload else None,
+            payload.email if payload else None,
+            payload.nickname if payload else None,
+        )
     except (PaymentConfigError, PaymentValidationError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except PaymentProviderError as exc:

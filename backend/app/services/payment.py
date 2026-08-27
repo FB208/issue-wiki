@@ -13,11 +13,12 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models import PaymentChannel, PaymentStatus, SponsorOrder, Task
+from app.models import PaymentChannel, PaymentStatus, SponsorOrder, Task, User
 
 FEATURE_ID_PATTERN = re.compile(r"\bIW-TASK-(\d+)\b", re.IGNORECASE)
 XORPAY_PAY_TYPE = "native"
 XORPAY_PAID_STATUSES = {"payed", "success"}
+XORPAY_CLOSED_STATUSES = {"expire", "not_exist", "fee_error"}
 
 
 class PaymentConfigError(ValueError):
@@ -29,6 +30,10 @@ class PaymentValidationError(ValueError):
 
 
 class PaymentProviderError(RuntimeError):
+    pass
+
+
+class PaymentProviderUncertainError(PaymentProviderError):
     pass
 
 
@@ -127,7 +132,14 @@ def process_afdian_order(db: Session, order_payload: dict[str, Any]) -> SponsorO
     return order
 
 
-def create_xorpay_sponsor_order(db: Session, task: Task | None, user: Any, amount_value: Any) -> tuple[SponsorOrder, dict[str, Any]]:
+def create_xorpay_sponsor_order(
+    db: Session,
+    task: Task | None,
+    user: Any,
+    amount_value: Any,
+    email: Any = None,
+    nickname: Any = None,
+) -> tuple[SponsorOrder, dict[str, Any]]:
     if amount_value is None:
         raise PaymentValidationError("请输入赞助金额")
     amount = parse_order_amount(amount_value)
@@ -138,10 +150,18 @@ def create_xorpay_sponsor_order(db: Session, task: Task | None, user: Any, amoun
         raise PaymentValidationError(f"赞助金额不能低于 ¥{format_amount(min_amount)}")
     validate_xorpay_settings()
 
+    contact_email = normalize_email(getattr(user, "email", None) or email)
+    sponsor_name = string_or_none(getattr(user, "nickname", None)) or string_or_none(nickname)
+    provider_user = user
+    if provider_user is None and contact_email:
+        provider_user = db.query(User).filter(User.email == contact_email).first()
+
     order = SponsorOrder(
         task_id=task.id if task else None,
         user_id=getattr(user, "id", None),
-        is_guest=user is None,
+        is_guest=user is None and not contact_email and not sponsor_name,
+        sponsor_name=sponsor_name,
+        contact_email=contact_email,
         merchant_order_no=generate_merchant_order_no(task.id if task else None),
         amount=amount,
         channel=PaymentChannel.xorpay.value,
@@ -151,20 +171,23 @@ def create_xorpay_sponsor_order(db: Session, task: Task | None, user: Any, amoun
     db.commit()
     db.refresh(order)
 
-    payload = build_xorpay_pay_payload(task, order, user)
+    payload = build_xorpay_pay_payload(task, order, provider_user)
     try:
         result = call_xorpay_pay(payload)
-    except PaymentProviderError as exc:
+    except PaymentProviderUncertainError as exc:
         mark_xorpay_order_failed(db, order, str(exc))
+        raise
+    except PaymentProviderError as exc:
+        delete_xorpay_order(db, order)
         raise
 
     if result.get("status") != "ok":
-        mark_xorpay_order_failed(db, order, json_dumps(result))
+        delete_xorpay_order(db, order)
         raise PaymentProviderError(xorpay_error_message(result))
 
     qr = string_or_none((result.get("info") or {}).get("qr") if isinstance(result.get("info"), dict) else None)
     if not qr:
-        mark_xorpay_order_failed(db, order, json_dumps(result))
+        delete_xorpay_order(db, order)
         raise PaymentProviderError("XorPay 未返回支付二维码")
 
     order.xorpay_aoid = string_or_none(result.get("aoid"))
@@ -202,6 +225,7 @@ def process_xorpay_notify(db: Session, form: dict[str, Any]) -> SponsorOrder:
         raise PaymentProviderError(f"XorPay 订单尚未确认支付：{query_result.get('status') or 'unknown'}")
 
     now = datetime.now(timezone.utc)
+    link_paid_order_user(db, order)
     order.status = PaymentStatus.paid.value
     order.paid_at = order.paid_at or parse_xorpay_pay_time(pay_time_text) or now
     order.callback_at = now
@@ -211,6 +235,50 @@ def process_xorpay_notify(db: Session, form: dict[str, Any]) -> SponsorOrder:
     db.commit()
     db.refresh(order)
     return order
+
+
+def finalize_xorpay_order(db: Session, order: SponsorOrder) -> SponsorOrder | dict[str, Any]:
+    """查询 XorPay 最终状态，补记成功订单或删除已关闭订单。"""
+    if order.channel != PaymentChannel.xorpay.value:
+        raise PaymentValidationError("订单渠道不匹配")
+    if order.status == PaymentStatus.paid.value:
+        return order
+
+    validate_xorpay_settings()
+    query_result = query_xorpay_order(order.merchant_order_no)
+    provider_status = str(query_result.get("status") or "")
+    if provider_status in XORPAY_PAID_STATUSES:
+        link_paid_order_user(db, order)
+        order.status = PaymentStatus.paid.value
+        order.paid_at = order.paid_at or datetime.now(timezone.utc)
+        order.xorpay_detail = json_dumps(query_result)
+        db.commit()
+        db.refresh(order)
+        return order
+
+    if provider_status in XORPAY_CLOSED_STATUSES:
+        result = {
+            "merchant_order_no": order.merchant_order_no,
+            "amount": order.amount,
+            "channel": order.channel,
+            "status": PaymentStatus.closed.value,
+            "paid_at": None,
+        }
+        db.delete(order)
+        db.commit()
+        return result
+
+    return order
+
+
+def link_paid_order_user(db: Session, order: SponsorOrder) -> None:
+    """支付成功后按订单邮箱关联已注册账号。"""
+    if order.user_id is not None or not order.contact_email:
+        return
+    linked_user = db.query(User).filter(User.email == order.contact_email).first()
+    if linked_user:
+        order.user_id = linked_user.id
+        order.is_guest = False
 
 
 def build_xorpay_qr_image_url(qr: str | None) -> str | None:
@@ -275,14 +343,18 @@ def call_xorpay_pay(payload: dict[str, str]) -> dict[str, Any]:
     try:
         response = httpx.post(url, data=payload, timeout=15)
     except httpx.HTTPError as exc:
-        raise PaymentProviderError(f"XorPay 下单请求失败：{exc}") from exc
+        raise PaymentProviderUncertainError(f"XorPay 下单请求失败：{exc}") from exc
+    if response.status_code >= 500:
+        raise PaymentProviderUncertainError(f"XorPay 下单 HTTP {response.status_code}：{response_text_summary(response)}")
     if response.status_code >= 400:
         raise PaymentProviderError(f"XorPay 下单 HTTP {response.status_code}：{response_text_summary(response)}")
     try:
         data = response.json()
     except ValueError as exc:
-        raise PaymentProviderError(f"XorPay 下单返回不是 JSON：{response_text_summary(response)}") from exc
-    return data if isinstance(data, dict) else {"status": "invalid_response", "raw": data}
+        raise PaymentProviderUncertainError(f"XorPay 下单返回不是 JSON：{response_text_summary(response)}") from exc
+    if not isinstance(data, dict):
+        raise PaymentProviderUncertainError("XorPay 下单返回的数据格式不正确")
+    return data
 
 
 def query_xorpay_order(merchant_order_no: str) -> dict[str, Any]:
@@ -304,6 +376,11 @@ def query_xorpay_order(merchant_order_no: str) -> dict[str, Any]:
 def mark_xorpay_order_failed(db: Session, order: SponsorOrder, detail: str) -> None:
     order.status = PaymentStatus.failed.value
     order.xorpay_detail = detail
+    db.commit()
+
+
+def delete_xorpay_order(db: Session, order: SponsorOrder) -> None:
+    db.delete(order)
     db.commit()
 
 
@@ -374,3 +451,8 @@ def string_or_none(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def normalize_email(value: Any) -> str | None:
+    text = string_or_none(value)
+    return text.lower() if text else None

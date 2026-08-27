@@ -161,6 +161,8 @@ class SponsorOrder(Base):
     task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id"), nullable=True, index=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     is_guest: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    sponsor_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    contact_email: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     merchant_order_no: Mapped[str] = mapped_column(String(80), unique=True, index=True)
     afdian_order_no: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True, index=True)
     afdian_user_id: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)

@@ -2,13 +2,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.dependencies import get_current_user_optional, get_db
 from app.models import PaymentChannel, PaymentStatus, SponsorOrder, User
-from app.schemas import PaymentConfigOut, PaymentSummaryOut, SponsorCreate, SponsorIntentOut, SponsorOrderOut, SponsorRankingItemOut
+from app.schemas import PaymentConfigOut, PaymentSummaryOut, SponsorCreate, SponsorIntentOut, SponsorOrderStatusOut, SponsorRankingItemOut
 from app.services.payment import (
     PaymentConfigError,
     PaymentProviderError,
@@ -19,6 +19,7 @@ from app.services.payment import (
     build_xorpay_qr_image_url,
     create_xorpay_sponsor_order,
     extract_afdian_order,
+    finalize_xorpay_order,
     process_afdian_order,
     process_xorpay_notify,
     xorpay_min_order_amount,
@@ -70,21 +71,56 @@ def payment_ranking(db: Session = Depends(get_db)) -> list[SponsorRankingItemOut
         for user_id, nickname, avatar_url, amount in rows
     ]
 
+    identified_rows = (
+        db.query(SponsorOrder.sponsor_name, SponsorOrder.contact_email, amount_sum)
+        .filter(
+            SponsorOrder.status == PaymentStatus.paid.value,
+            SponsorOrder.user_id.is_(None),
+            SponsorOrder.is_guest.is_(False),
+        )
+        .group_by(SponsorOrder.sponsor_name, SponsorOrder.contact_email)
+        .all()
+    )
+    items.extend(
+        SponsorRankingItemOut(
+            user_id=None,
+            nickname=sponsor_name or "爱心用户",
+            avatar_url=None,
+            amount=amount,
+            is_guest=False,
+        )
+        for sponsor_name, _contact_email, amount in identified_rows
+    )
+    items.sort(key=lambda item: item.amount, reverse=True)
+
     guest_amount = db.query(func.coalesce(func.sum(SponsorOrder.amount), 0)).filter(
         SponsorOrder.status == PaymentStatus.paid.value,
-        or_(SponsorOrder.user_id.is_(None), SponsorOrder.is_guest.is_(True)),
+        SponsorOrder.is_guest.is_(True),
     ).scalar()
     if guest_amount:
         items.append(SponsorRankingItemOut(user_id=None, nickname="游客赞助", avatar_url=None, amount=guest_amount, is_guest=True))
     return items
 
 
-@router.get("/orders/{merchant_order_no}", response_model=SponsorOrderOut)
-def get_payment_order(merchant_order_no: str, db: Session = Depends(get_db)) -> SponsorOrderOut:
+@router.get("/orders/{merchant_order_no}", response_model=SponsorOrderStatusOut)
+def get_payment_order(merchant_order_no: str, db: Session = Depends(get_db)) -> SponsorOrderStatusOut:
     order = db.query(SponsorOrder).filter(SponsorOrder.merchant_order_no == merchant_order_no).first()
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订单不存在")
     return order
+
+
+@router.post("/orders/{merchant_order_no}/finalize", response_model=SponsorOrderStatusOut)
+def finalize_payment_order(merchant_order_no: str, db: Session = Depends(get_db)) -> SponsorOrderStatusOut:
+    order = db.query(SponsorOrder).filter(SponsorOrder.merchant_order_no == merchant_order_no).first()
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订单不存在")
+    try:
+        return finalize_xorpay_order(db, order)
+    except (PaymentConfigError, PaymentValidationError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except PaymentProviderError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
 @router.post("/tip", response_model=SponsorIntentOut)
@@ -112,7 +148,14 @@ def create_author_tip_order(
         )
 
     try:
-        order, result = create_xorpay_sponsor_order(db, None, user, payload.amount if payload else None)
+        order, result = create_xorpay_sponsor_order(
+            db,
+            None,
+            user,
+            payload.amount if payload else None,
+            payload.email if payload else None,
+            payload.nickname if payload else None,
+        )
     except (PaymentConfigError, PaymentValidationError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except PaymentProviderError as exc:
@@ -128,7 +171,7 @@ def create_author_tip_order(
         status=order.status,
         qr=order.xorpay_qr,
         qr_image_url=build_xorpay_qr_image_url(order.xorpay_qr),
-        expires_in=int(result.get("expires_in") or result.get("expire_in") or 0) or None,
+        expires_in=int(result.get("expires_in") or result.get("expire_in") or max(60, settings.xorpay_order_expire_seconds)),
     )
 
 

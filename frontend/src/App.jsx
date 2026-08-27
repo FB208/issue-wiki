@@ -631,8 +631,9 @@ function SponsorRanking({ items, title = "赞助排行", limit = null, includeGu
         <div className="sponsor-ranking-list">
           {ranking.map((item, index) => {
             const user = { id: item.user_id ?? "guest", nickname: item.nickname, avatar_url: item.avatar_url };
+            const rankingKey = item.user_id ? `user-${item.user_id}` : item.is_guest ? "guest" : `sponsor-${item.nickname}-${index}`;
             return (
-              <div key={item.is_guest ? "guest" : item.user_id} className={`sponsor-ranking-item${item.is_guest ? " guest" : ""}`}>
+              <div key={rankingKey} className={`sponsor-ranking-item${item.is_guest ? " guest" : ""}`}>
                 <span className="sponsor-rank">{item.is_guest ? "游客" : index + 1}</span>
                 <div className="sponsor-ranking-user"><UserAvatar user={user} size="sm" /><span>{item.nickname}</span></div>
                 <b>{formatMoney(item.amount)}</b>
@@ -763,10 +764,13 @@ function SponsorModal({ task, close, onDone }) {
   useEffect(() => {
     if (intent?.channel !== "xorpay" || !intent.merchant_order_no || ["paid", "failed", "closed"].includes(intent.status)) return undefined;
     let stopped = false;
+    let timer = 0;
     async function pollOrder() {
+      const expired = Date.now() >= intent.expires_at;
       setPolling(true);
       try {
-        const order = await request(`/payments/orders/${encodeURIComponent(intent.merchant_order_no)}`);
+        const orderPath = `/payments/orders/${encodeURIComponent(intent.merchant_order_no)}`;
+        const order = await request(expired ? `${orderPath}/finalize` : orderPath, expired ? { method: "POST" } : undefined);
         if (stopped) return;
         if (order.status === "paid") {
           setIntent((current) => ({ ...current, status: "paid" }));
@@ -775,21 +779,24 @@ function SponsorModal({ task, close, onDone }) {
         } else if (order.status === "failed" || order.status === "closed") {
           setIntent((current) => ({ ...current, status: order.status }));
           setError("订单未完成，请重新生成支付二维码");
+        } else {
+          setError("");
         }
       } catch (err) {
         if (!stopped) setError(err.message);
       } finally {
-        if (!stopped) setPolling(false);
+        if (!stopped) {
+          setPolling(false);
+          timer = window.setTimeout(pollOrder, expired ? 60000 : Math.min(3000, Math.max(0, intent.expires_at - Date.now())));
+        }
       }
     }
-    const firstTimer = window.setTimeout(pollOrder, 1500);
-    const timer = window.setInterval(pollOrder, 3000);
+    timer = window.setTimeout(pollOrder, Math.min(1500, Math.max(0, intent.expires_at - Date.now())));
     return () => {
       stopped = true;
-      window.clearTimeout(firstTimer);
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [intent?.channel, intent?.merchant_order_no, intent?.status]);
+  }, [intent?.channel, intent?.merchant_order_no, intent?.status, intent?.expires_at]);
 
   async function submit(event) {
     event.preventDefault();
@@ -803,7 +810,10 @@ function SponsorModal({ task, close, onDone }) {
         return;
       }
       const result = await request(sponsorEndpoint, { method: "POST", body: JSON.stringify({ amount }) });
-      setIntent(result);
+      setIntent({
+        ...result,
+        expires_at: Date.now() + Math.max(60, Number(result.expires_in) || 7200) * 1000,
+      });
       notify("订单已创建，请使用微信扫码支付");
     }).catch((err) => setError(err.message));
   }
