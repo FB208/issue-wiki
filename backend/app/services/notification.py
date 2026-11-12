@@ -13,7 +13,7 @@ from app.core.config import settings
 
 
 ALIYUN_REGION_ID = "cn-hangzhou"
-ALIYUN_SMS_SIGN_NAME = "速通互联验证码"
+ALIYUN_SMS_SIGN_NAME = "恒创联众"
 ALIYUN_SMS_TEMPLATE_CODE = "100001"
 ALIYUN_SMS_VALID_TIME = 300
 
