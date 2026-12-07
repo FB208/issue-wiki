@@ -17,6 +17,7 @@ from app.models import PaymentChannel, PaymentStatus, SponsorOrder, Task, User
 
 FEATURE_ID_PATTERN = re.compile(r"\bIW-TASK-(\d+)\b", re.IGNORECASE)
 XORPAY_PAY_TYPE = "native"
+XORPAY_NAME_MAX_BYTES = 64
 XORPAY_PAID_STATUSES = {"payed", "success"}
 XORPAY_CLOSED_STATUSES = {"expire", "not_exist", "fee_error"}
 
@@ -319,7 +320,8 @@ def validate_xorpay_settings() -> None:
 
 
 def build_xorpay_pay_payload(task: Task | None, order: SponsorOrder, user: Any) -> dict[str, str]:
-    name = (f"赞助：{task.name}" if task else "打赏作者")[:120]
+    name = f"赞助：{task.name}" if task else "打赏作者"
+    name = name.encode("utf-8")[:XORPAY_NAME_MAX_BYTES].decode("utf-8", errors="ignore")
     price = format_amount(parse_order_amount(order.amount))
     notify_url = settings.xorpay_notify_url.strip()
     payload = {
