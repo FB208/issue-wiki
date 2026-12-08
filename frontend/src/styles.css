@@ -1272,6 +1272,11 @@ td small {
 }
 
 .admin-row > * { min-width: 0; }
+.order-admin {
+  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
+  overflow-wrap: anywhere;
+}
+
 .admin-row .btn,
 .admin-row select {
   min-height: var(--control-height-sm);

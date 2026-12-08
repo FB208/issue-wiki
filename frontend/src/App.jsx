@@ -17,6 +17,13 @@ const statusOptions = [
   { value: "completed", label: "已完成" },
 ];
 
+const paymentStatusOptions = [
+  { value: "pending", label: "待支付" },
+  { value: "paid", label: "已支付" },
+  { value: "failed", label: "支付失败" },
+  { value: "closed", label: "已关闭" },
+];
+
 const sourceOptions = [
   { value: "admin", label: "管理员" },
   { value: "user", label: "用户" },
@@ -1308,6 +1315,7 @@ function AdminPage({ user, openAuth, refreshNav, refreshBranding }) {
     orders: defaultPageParams,
   });
   const [adminTaskFilters, setAdminTaskFilters] = useState(createDefaultAdminTaskFilters);
+  const [adminOrderStatus, setAdminOrderStatus] = useState("");
   const [heroContent, setHeroContent] = useState("");
   const [siteForm, setSiteForm] = useState({ logo_url: "", title: "", subtitle: "" });
   const [logoFile, setLogoFile] = useState(null);
@@ -1507,7 +1515,7 @@ function AdminPage({ user, openAuth, refreshNav, refreshBranding }) {
       if (tab === "folders") next.folders = await request(`/admin/folders${toQuery(activePaging)}`);
       if (tab === "users") next.users = await request(`/admin/users${toQuery(activePaging)}`);
       if (tab === "comments") next.comments = await request(`/admin/comments${toQuery(activePaging)}`);
-      if (tab === "orders") next.orders = await request(`/admin/orders${toQuery(activePaging)}`);
+      if (tab === "orders") next.orders = await request(`/admin/orders${toQuery({ ...activePaging, status: adminOrderStatus })}`);
       if (tab === "home") {
         const result = await request("/admin/home-hero");
         setHeroContent(result.content);
@@ -1535,6 +1543,7 @@ function AdminPage({ user, openAuth, refreshNav, refreshBranding }) {
     adminTaskFilters.source.join(","),
     adminTaskFilters.visibility,
     adminTaskFilters.github_sync,
+    adminOrderStatus,
   ]);
   useEffect(() => { if (taskDetail?.id) loadTaskDetail(taskDetail.id); }, [taskDetail?.id, taskDetailPaging.page, taskDetailPaging.page_size]);
 
@@ -1774,7 +1783,20 @@ function AdminPage({ user, openAuth, refreshNav, refreshBranding }) {
       </div>}
       {tab === "users" && <div className="panel admin-panel"><div className="panel-head"><h2>用户管理</h2></div>{adminLoading ? <div className="empty">加载中...</div> : <div className="admin-list">{pageItems(data.users).map((item) => { const userBusy = busy(`admin-user-status-${item.id}`); return <div key={item.id} className="admin-row"><b>{item.nickname}</b><span>{item.email || item.phone}</span><span>{item.is_banned ? "已封禁" : "正常"}</span><button className="btn" disabled={userBusy} aria-busy={userBusy} onClick={() => updateUserStatus(item)}>{loadingText(userBusy, item.is_banned ? "解封" : "封禁", "处理中...")}</button></div>; })}</div>}<Pagination pageData={data.users} loading={adminLoading} onChange={(next) => updateAdminPaging("users", next)} /></div>}
       {tab === "comments" && <div className="panel admin-panel"><div className="panel-head"><h2>评论管理</h2></div>{adminLoading ? <div className="empty">加载中...</div> : <CommentAdminList comments={pageItems(data.comments)} action={commentAction} busy={busy} />}<Pagination pageData={data.comments} loading={adminLoading} onChange={(next) => updateAdminPaging("comments", next)} /></div>}
-      {tab === "orders" && <div className="panel admin-panel"><div className="panel-head"><h2>订单管理</h2></div>{adminLoading ? <div className="empty">加载中...</div> : <OrderList orders={pageItems(data.orders)} />}<Pagination pageData={data.orders} loading={adminLoading} onChange={(next) => updateAdminPaging("orders", next)} /></div>}
+      {tab === "orders" && <div className="panel admin-panel">
+        <div className="panel-head">
+          <h2>订单管理</h2>
+          <div className="filters">
+            <label className="filter-label" htmlFor="admin-order-status">支付状态</label>
+            <select id="admin-order-status" value={adminOrderStatus} disabled={adminLoading} onChange={(event) => { setAdminOrderStatus(event.target.value); updateAdminPaging("orders", { page: 1 }); }}>
+              <option value="">全部状态</option>
+              {paymentStatusOptions.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+          </div>
+        </div>
+        {adminLoading ? <div className="empty">加载中...</div> : <OrderList orders={pageItems(data.orders)} adminView />}
+        <Pagination pageData={data.orders} loading={adminLoading} onChange={(next) => updateAdminPaging("orders", next)} />
+      </div>}
       {taskDetail && <TaskDetailModal task={taskDetail} commentsPage={taskDetailComments} loading={taskDetailLoading} user={user} openAuth={openAuth} close={() => setTaskDetail(null)} onEdit={openEditTaskDrawer} onCreateComment={createTaskDetailComment} commentBusy={busy(`admin-task-detail-comment-${taskDetail.id}`)} onPageChange={(next) => setTaskDetailPaging((current) => ({ ...current, ...next }))} />}
       <BottomDrawer title={editingTask ? "编辑任务" : "新增任务"} open={taskDrawerOpen} height={taskDrawerHeight} setHeight={setTaskDrawerHeight} close={closeTaskDrawer}>
         <form className="form drawer-form" onSubmit={submitTask}>
@@ -2102,11 +2124,22 @@ function CommentAdminList({ comments, action, busy }) {
   })}</div>;
 }
 
-function OrderList({ orders }) {
+function OrderList({ orders, adminView = false }) {
   if (!orders.length) return <div className="empty">暂无订单</div>;
   return <div className="admin-list">{orders.map((order) => {
     const providerOrderNo = order.xorpay_aoid || order.afdian_order_no || "-";
-    return <div key={order.id} className="admin-row"><b>{order.merchant_order_no}</b><span>{order.task_id ? `任务 #${order.task_id}` : "赞助作者"}</span><span>{order.channel}</span><span>{providerOrderNo}</span><span>¥{order.amount}</span><span>{order.status}</span><span>{formatDate(order.created_at)}</span></div>;
+    const sponsor = order.sponsor_name || order.contact_email || (order.user_id ? `用户 #${order.user_id}` : order.afdian_user_id ? `爱发电用户 ${order.afdian_user_id}` : "匿名用户");
+    const statusLabel = paymentStatusOptions.find((item) => item.value === order.status)?.label || order.status;
+    return <div key={order.id} className={`admin-row${adminView ? " order-admin" : ""}`}>
+      <b>{order.merchant_order_no}</b>
+      {adminView && <span>打赏人：{sponsor}</span>}
+      <span>{order.task_id ? `任务 #${order.task_id}` : "赞助作者"}</span>
+      <span>{order.channel}</span>
+      <span>{providerOrderNo}</span>
+      <span>¥{order.amount}</span>
+      <span>{adminView ? statusLabel : order.status}</span>
+      <span>{adminView ? `订单时间：${formatDateTime(order.created_at)}` : formatDate(order.created_at)}</span>
+    </div>;
   })}</div>;
 }
 
@@ -2457,6 +2490,14 @@ function Notice({ message, type = "info" }) {
 function formatDate(value) {
   if (!value) return "-";
   return new Date(value).toLocaleDateString("zh-CN");
+}
+
+function formatDateTime(value) {
+  if (!value) return "-";
+  return new Date(value).toLocaleString("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
 }
 
 function formatMoney(value) {
